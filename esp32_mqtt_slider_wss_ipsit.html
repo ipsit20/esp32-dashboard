@@ -1,0 +1,244 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>ESP32 Servo MQTT Slider (WSS ready)</title>
+  <style>
+    body { font-family: Arial, Helvetica, sans-serif; max-width:720px; margin:30px auto; padding:10px; }
+    .card { border:1px solid #ddd; border-radius:8px; padding:18px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
+    h1 { font-size:20px; margin:0 0 12px; }
+    .row { display:flex; gap:10px; align-items:center; margin:10px 0; }
+    .status { padding:6px 10px; border-radius:6px; font-weight:600; }
+    .connected { background:#e6ffed; color:#006400; border:1px solid #c8f5d0; }
+    .disconnected { background:#fff4f4; color:#800; border:1px solid #f0c8c8; }
+    button { padding:8px 12px; border-radius:6px; border:1px solid #999; background:#f7f7f7; cursor:pointer; }
+    input[type="range"] { width:100%; }
+    .big { font-size:18px; font-weight:700; }
+    pre { white-space: pre-wrap; word-wrap: break-word; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>ESP32 Servo — MQTT Slider (WSS ready)</h1>
+
+    <div class="row">
+      <label style="width:110px">Broker (WS/WSS):</label>
+      <input id="host" value="broker.hivemq.com" style="flex:1" />
+      <input id="port" value="8000" style="width:70px" />
+      <button id="btnConnect">Connect</button>
+    </div>
+
+    <div class="row">
+      <label style="width:110px">Client ID:</label>
+      <input id="clientId" value="ipsit_web_01" />
+      <div id="status" class="status disconnected">Disconnected</div>
+    </div>
+
+    <div style="margin-top:12px;">
+      <label style="display:block; margin-bottom:6px">Device / Topic</label>
+      <input id="deviceId" value="ipsit_esp32_01" style="width:100%" />
+      <small>Published topic will be: <code id="showTopic"></code></small>
+    </div>
+
+    <hr/>
+
+    <div style="margin-top:14px;">
+      <div class="row" style="align-items:baseline">
+        <label style="width:110px">Angle</label>
+        <div style="flex:1">
+          <input id="angleSlider" type="range" min="0" max="180" value="90" />
+          <div style="display:flex; justify-content:space-between; margin-top:6px;">
+            <span>0°</span><span id="angleVal" class="big">90°</span><span>180°</span>
+          </div>
+        </div>
+      </div>
+
+      <div style="margin-top:8px; display:flex; gap:8px;">
+        <button data-angle="0" class="preset">0°</button>
+        <button data-angle="45" class="preset">45°</button>
+        <button data-angle="90" class="preset">90°</button>
+        <button data-angle="135" class="preset">135°</button>
+        <button data-angle="180" class="preset">180°</button>
+      </div>
+    </div>
+
+    <hr/>
+
+    <div>
+      <label>Publish / Subscribe</label>
+      <div style="display:flex; gap:8px; margin-top:6px;">
+        <input id="pubTopic" style="flex:1" />
+        <button id="btnPublish">Publish current</button>
+      </div>
+      <div style="margin-top:8px;">
+        <label>Subscribe topic:</label>
+        <input id="subTopic" style="width:100%" placeholder="(optional)"/>
+        <button id="btnSubscribe">Subscribe</button>
+      </div>
+      <pre id="log" style="height:140px; overflow:auto; background:#111; color:#bfbfbf; padding:8px; border-radius:6px; margin-top:8px;"></pre>
+    </div>
+  </div>
+
+  <!-- MQTT.js from CDN -->
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script>
+    // DOM
+    const hostInput = document.getElementById('host');
+    const portInput = document.getElementById('port');
+    const clientIdInput = document.getElementById('clientId');
+    const btnConnect = document.getElementById('btnConnect');
+    const statusEl = document.getElementById('status');
+    const deviceIdInput = document.getElementById('deviceId');
+    const showTopic = document.getElementById('showTopic');
+    const angleSlider = document.getElementById('angleSlider');
+    const angleVal = document.getElementById('angleVal');
+    const presets = document.querySelectorAll('.preset');
+    const btnPublish = document.getElementById('btnPublish');
+    const pubTopicInput = document.getElementById('pubTopic');
+    const subTopicInput = document.getElementById('subTopic');
+    const btnSubscribe = document.getElementById('btnSubscribe');
+    const log = document.getElementById('log');
+
+    let client = null;
+    let isConnected = false;
+
+    function topicForDevice(deviceId) {
+      return `esp32/servo/${deviceId}/angle`;
+    }
+
+    function writeLog(s) {
+      const t = new Date().toLocaleTimeString();
+      log.textContent += `[${t}] ${s}\n`;
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function updateTopicUI() {
+      const t = topicForDevice(deviceIdInput.value.trim() || 'ipsit_esp32_01');
+      showTopic.textContent = t;
+      pubTopicInput.value = t;
+    }
+
+    deviceIdInput.addEventListener('input', updateTopicUI);
+    updateTopicUI();
+
+    // slider: update display instantly, publish only on change (release)
+    angleSlider.addEventListener('input', () => {
+      angleVal.textContent = angleSlider.value + '°';
+    });
+    angleSlider.addEventListener('change', () => {
+      if (isConnected) publishAngle(angleSlider.value);
+    });
+    angleSlider.addEventListener('touchend', () => {
+      if (isConnected) publishAngle(angleSlider.value);
+    });
+
+    // presets
+    presets.forEach(b => {
+      b.addEventListener('click', () => {
+        const a = b.getAttribute('data-angle');
+        angleSlider.value = a;
+        angleVal.textContent = a + '°';
+        if (isConnected) publishAngle(a);
+      });
+    });
+
+    function setStatus(connected) {
+      isConnected = connected;
+      if (connected) {
+        statusEl.textContent = 'Connected';
+        statusEl.className = 'status connected';
+      } else {
+        statusEl.textContent = 'Disconnected';
+        statusEl.className = 'status disconnected';
+      }
+    }
+
+    function chooseProto(host, port) {
+      // Use wss if port is 8884 OR page is served over https
+      if (String(port) === '8884' || window.location.protocol === 'https:') return 'wss';
+      return 'ws';
+    }
+
+    function connect() {
+      if (client && isConnected) {
+        writeLog('Already connected');
+        return;
+      }
+      const host = hostInput.value.trim() || 'broker.hivemq.com';
+      const port = portInput.value.trim() || '8000';
+      const clientId = clientIdInput.value.trim() || 'web_' + Math.random().toString(16).slice(2,8);
+      const proto = chooseProto(host, port);
+      const url = `${proto}://${host}:${port}/mqtt`;
+      writeLog(`Connecting to ${url} as ${clientId} ...`);
+      try {
+        client = mqtt.connect(url, { clientId: clientId, keepalive: 60, clean: true });
+      } catch (e) {
+        writeLog('Connect error: ' + e);
+        setStatus(false);
+        return;
+      }
+
+      client.on('connect', () => {
+        writeLog('MQTT connect OK');
+        setStatus(true);
+        const statusTopic = `esp32/servo/${deviceIdInput.value.trim()}/status`;
+        client.subscribe(statusTopic, (err) => {
+          if (!err) writeLog('Subscribed to status: ' + statusTopic);
+        });
+      });
+
+      client.on('reconnect', () => writeLog('Reconnecting...'));
+      client.on('close', () => { writeLog('Connection closed'); setStatus(false); });
+      client.on('offline', () => { writeLog('Offline'); setStatus(false); });
+      client.on('error', (err) => writeLog('Error: ' + err));
+      client.on('message', (topic, payload) => {
+        writeLog(`<< ${topic} : ${payload.toString()}`);
+      });
+    }
+
+    function publishAngle(angle) {
+      if (!client || !isConnected) {
+        writeLog('Not connected; cannot publish');
+        return;
+      }
+      const topic = topicForDevice(deviceIdInput.value.trim());
+      client.publish(topic, String(angle), { qos: 0, retain: false }, (err) => {
+        if (err) writeLog('Publish err: ' + err);
+        else writeLog(`-> ${topic} : ${angle}`);
+      });
+    }
+
+    // Buttons
+    btnConnect.addEventListener('click', () => {
+      if (!isConnected) connect();
+      else {
+        if (client) client.end();
+        setStatus(false);
+      }
+    });
+
+    btnPublish.addEventListener('click', () => {
+      const topic = pubTopicInput.value.trim() || topicForDevice(deviceIdInput.value.trim());
+      const msg = angleSlider.value;
+      if (client && isConnected) {
+        client.publish(topic, String(msg), {qos:0}, (err) => {
+          if (err) writeLog('Publish error: ' + err); else writeLog(`-> ${topic} : ${msg}`);
+        });
+      } else writeLog('Not connected');
+    });
+
+    btnSubscribe.addEventListener('click', () => {
+      const s = subTopicInput.value.trim();
+      if (!s) { writeLog('Enter a topic to subscribe'); return; }
+      if (client && isConnected) {
+        client.subscribe(s, (err) => {
+          if (err) writeLog('Subscribe error: ' + err); else writeLog('Subscribed to ' + s);
+        });
+      } else writeLog('Not connected');
+    });
+
+    // update shown topic on load
+    updateTopicUI();
+  </script>
+</body>
+</html>
